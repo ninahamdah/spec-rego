@@ -6,9 +6,10 @@
 // of it holds.
 //
 // The explicit body form `not { … }` and the group `not (…)` (under `import future.keywords.not`) are the
-// logic-ops leaf's constructs: this leaf hands them to its parser, which also reads a negated set or term
-// where the module does not enable them. `not not expr` is a Not over the inner negated literal, so the
-// inner bindings still do not escape.
+// logic-ops leaf's constructs: this leaf hands those to its parser, with the renaming and safety its
+// bodies need. A negated set, object, comprehension or parenthesised term is not a body, with or without
+// the import: `not {1, 2}`, `not {"a": 1}`, `not {x | x := 1}` and `not (1) == 1` negate a term, and
+// reading them as bodies is a parse error or worse. `not not expr` is a parse error, as in OPA.
 
 import { evalBody, evalLiteral, intercept } from '../core/eval.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
@@ -49,20 +50,55 @@ function plainLiteral(p, start) {
   return { kind: 'Expr', text: p.text(start), term: call, negated: false, with: [] };
 }
 
-// `not` is already consumed. `not { … }` and `not not …` are a Not literal over a body; anything else is
-// the plain literal that follows, marked negated.
-function parseNot(p, start) {
-  if (p.at('{') || p.at('(')) {
-    // `not { … }` / `not (…)` is the logic-ops leaf's explicit body or group where the
-    // module enables it, and a negated set/object/term where it does not; its parser
-    // (the `logic` table's `not`) reads both, with the renaming and safety its bodies
-    // need. Reading the body here instead breaks variables bound inside it.
-    const logicNot = syntaxOf('logic', 'not');
-    if (logicNot !== undefined) return logicNot(p, null, start);
+// Whether this module enables the explicit body/group forms: an import of `future.keywords` (with or
+// without `.not`) or of `rego.v2` among the parser's tokens.
+function bodyEnabled(p) {
+  const v = (p.tokens ?? []).map((tok) => tok.value);
+  return v.some((tok, i) => tok === 'import' && v[i + 2] === '.'
+    && ((v[i + 1] === 'future' && v[i + 3] === 'keywords') || (v[i + 1] === 'rego' && v[i + 3] === 'v2')));
+}
+
+const TERM_AFTER = new Set(['=', ':=', '==', '!=', '<', '>', '<=', '>=', '+', '-', '*', '/', '%', '.', '[', '(']);
+
+// Whether the `{`/`(` at the parser stands for a term rather than a body/group: an empty pair, a top-level
+// `,`/`:`/`|` inside braces (a set, object or comprehension), or an operator or suffix after the closing
+// bracket (`not (1) == 1`, `not {1, 2} == {1, 2}`) makes it one. A body holds literals separated by
+// newlines or `;`, never a top-level comma.
+function termForm(p) {
+  const pairs = { '(': ')', '[': ']', '{': '}' };
+  const open = p.peek();
+  const stack = [pairs[open.value]];
+  for (let i = p.pos + 1; i < p.tokens.length; i++) {
+    const tok = p.tokens[i];
+    if (pairs[tok.value] !== undefined) stack.push(pairs[tok.value]);
+    else if (tok.value === stack[stack.length - 1]) {
+      stack.pop();
+      if (stack.length === 0) {
+        if (i === p.pos + 1) return true;
+        const after = p.tokens[i + 1];
+        return after !== undefined && TERM_AFTER.has(after.value);
+      }
+    } else if (stack.length === 1 && open.value === '{'
+      && (tok.value === ',' || tok.value === ':' || tok.value === '|')) return true;
   }
-  if (p.peek().value === 'not' && p.peek().type === 'keyword') {
-    const inner = p.parseLiteral();
-    return { kind: 'Not', text: p.text(start), body: [inner], negated: true, with: [] };
+  return true;
+}
+
+// `not` is already consumed. An enabled body/group goes to the logic-ops parser (the `logic` table's
+// `not`); anything else is the plain literal that follows, marked negated. A body reading that fails to
+// parse falls back to the plain literal: the term reading is the one OPA takes then.
+function parseNot(p, start) {
+  if ((p.at('{') || p.at('(')) && bodyEnabled(p) && !termForm(p)) {
+    const logicNot = syntaxOf('logic', 'not');
+    if (logicNot !== undefined) {
+      const mark = p.mark();
+      try {
+        return logicNot(p, null, start);
+      } catch (err) {
+        if (err?.code !== 'rego_parse_error') throw err;
+        p.reset(mark);
+      }
+    }
   }
   const inner = plainLiteral(p, start);
   return { ...inner, negated: true, text: p.text(start) };

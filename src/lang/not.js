@@ -5,12 +5,13 @@
 // is OPA's error too and propagates; a non-strict builtin error is already undefined inside, so the negation
 // of it holds.
 //
-// The explicit body form `not { … }` (under `import future.keywords`) is a literal of kind Not holding the
-// body; it holds when no env makes every literal of the body hold. `not not expr` reads the same way, a Not
-// over the inner negated literal, so the inner bindings still do not escape.
+// The explicit body form `not { … }` and the group `not (…)` (under `import future.keywords.not`) are the
+// logic-ops leaf's constructs: this leaf hands them to its parser, which also reads a negated set or term
+// where the module does not enable them. `not not expr` is a Not over the inner negated literal, so the
+// inner bindings still do not escape.
 
 import { evalBody, evalLiteral, intercept } from '../core/eval.js';
-import { defineNode, defineSyntax } from '../core/registry.js';
+import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
 import { ASSIGN, UNIFY } from '../core/syntax.js';
 import { makeBuiltinRef, tryCommaIn } from '../parser/expr.js';
 
@@ -51,10 +52,13 @@ function plainLiteral(p, start) {
 // `not` is already consumed. `not { … }` and `not not …` are a Not literal over a body; anything else is
 // the plain literal that follows, marked negated.
 function parseNot(p, start) {
-  if (p.at('{')) {
-    p.next();
-    const body = p.parseBody('}');
-    return { kind: 'Not', text: p.text(start), body, negated: true, with: [] };
+  if (p.at('{') || p.at('(')) {
+    // `not { … }` / `not (…)` is the logic-ops leaf's explicit body or group where the
+    // module enables it, and a negated set/object/term where it does not; its parser
+    // (the `logic` table's `not`) reads both, with the renaming and safety its bodies
+    // need. Reading the body here instead breaks variables bound inside it.
+    const logicNot = syntaxOf('logic', 'not');
+    if (logicNot !== undefined) return logicNot(p, null, start);
   }
   if (p.peek().value === 'not' && p.peek().type === 'keyword') {
     const inner = p.parseLiteral();

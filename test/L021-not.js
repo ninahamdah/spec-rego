@@ -26,10 +26,18 @@ test('bound variables are read inside, nothing binds out of a negation', () => {
 });
 
 test('explicit body and double negation', () => {
-  assert.equal(holds('not { input.a; input.b }', { input: '{"a":true}' }), true);
-  assert.equal(holds('not { input.a; input.b }', { input: '{"a":true,"b":true}' }), false);
+  const mod = (body) => [`package test\nimport future.keywords.not\np if { ${body} }`];
+  const p = (body, extra = {}) => holds('data.test.p = x', { modules: mod(body), ...extra });
+  assert.equal(p('not { input.a; input.b }', { input: '{"a":true}' }), true);
+  assert.equal(p('not { input.a; input.b }', { input: '{"a":true,"b":true}' }), false);
+  // Variables bound inside the body are the body's own: enumeration there decides it.
+  assert.equal(p('not { x = [1, 2][_]; x == 2 }'), false);
+  assert.equal(p('not { x = [1, 2][_]; x == 3 }'), true);
+  assert.equal(p('not { some n in input.xs; n < 0 }', { input: '{"xs":[1,-1]}' }), false);
   assert.equal(holds('not not true'), true);
   assert.equal(holds('not not false'), false);
+  // Without the keyword import, `not {1, 2}` negates a set term, not a body.
+  assert.equal(holds('not {1, 2}'), false);
 });
 
 test('a strict builtin error inside a negation propagates', () => {

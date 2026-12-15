@@ -5,11 +5,17 @@
 // is OPA's error too and propagates; a non-strict builtin error is already undefined inside, so the negation
 // of it holds.
 //
-// The explicit body form `not { … }` and the group `not (…)` (under `import future.keywords.not`) are the
-// logic-ops leaf's constructs: this leaf hands those to its parser, with the renaming and safety its
-// bodies need. A negated set, object, comprehension or parenthesised term is not a body, with or without
-// the import: `not {1, 2}`, `not {"a": 1}`, `not {x | x := 1}` and `not (1) == 1` negate a term, and
-// reading them as bodies is a parse error or worse. `not not expr` is a parse error, as in OPA.
+// The explicit body form `not { … }` and the group `not (…)` (under `import future.keywords.not`, all of
+// `future.keywords`, or `rego.v2`) are the logic-ops leaf's constructs: this leaf hands those to its parser,
+// with the renaming and safety its bodies need. The hand-over is conditional, because the same brackets also
+// write a term the negation applies to: a set, object or comprehension (`not {1, 2}`, `not {"a": 1}`,
+// `not {x | x := 1}`) and a bracketed term followed by an operator (`not {1} in [{1}]`, `not (1) == 1`,
+// `not ({"a": 1}).a`) negate that term, with or without the import, and reading them as bodies is a parse
+// error or worse. So a bracketed form followed by a term operator is read here as the plain literal it is,
+// and a body reading that fails to parse falls back to that same plain literal: the multi-element set or
+// object and the comprehension are exactly the forms the body grammar refuses. What the body grammar accepts
+// as a single literal — an object, a comprehension — holds and is defined exactly where the term is, so the
+// two readings agree there. `not not expr` is a parse error, as in OPA.
 
 import { evalBody, evalLiteral, intercept } from '../core/eval.js';
 import { defineNode, defineSyntax, syntaxOf } from '../core/registry.js';
@@ -39,56 +45,115 @@ defineNode('Not', evalNot);
 
 // One plain literal as the parser reads it (a term, `x in xs`, `a = b`, `a := b`), for the term after `not`.
 function plainLiteral(p, start) {
-  const term = tryCommaIn(p, p.parseTerm());
+  const term = tryCommaIn(p, p.parseTerm(0));
   if (!p.at('=') && !p.at(':=')) {
     return { kind: 'Expr', text: p.text(start), term, negated: false, with: [] };
   }
   const op = p.next();
-  const args = [term, p.parseTerm()];
+  const args = [term, p.parseTerm(0)];
   const fn = makeBuiltinRef(op.value === ':=' ? ASSIGN : UNIFY);
   const call = { kind: 'Call', text: p.text(start), fn, args, target: null, infix: op.value };
   return { kind: 'Expr', text: p.text(start), term: call, negated: false, with: [] };
 }
 
-// Whether this module enables the explicit body/group forms: an import of `future.keywords` (with or
-// without `.not`) or of `rego.v2` among the parser's tokens.
+// Whether this module enables the explicit body/group forms: an import of exactly `future.keywords.not`,
+// `future.keywords` or `rego.v2`. A partial import (`future.keywords.in`, `future.keywords.every`) or
+// `rego.v1` enables nothing here.
+const ENABLING = [['future', 'keywords', 'not'], ['future', 'keywords'], ['rego', 'v2']];
 function bodyEnabled(p) {
-  const v = (p.tokens ?? []).map((tok) => tok.value);
-  return v.some((tok, i) => tok === 'import' && v[i + 2] === '.'
-    && ((v[i + 1] === 'future' && v[i + 3] === 'keywords') || (v[i + 1] === 'rego' && v[i + 3] === 'v2')));
+  const toks = p.tokens ?? [];
+  const isImport = (t) => t?.type === 'keyword' && t.value === 'import';
+  const partAt = (i, word) => (toks[i]?.type === 'ident' || toks[i]?.type === 'keyword') && toks[i].value === word;
+  const dotAt = (i) => toks[i]?.type === 'punct' && toks[i].value === '.';
+  return toks.some((tok, i) => isImport(tok) && ENABLING.some((path) => path.every((word, k) => (
+    partAt(i + 1 + 2 * k, word) && (k === path.length - 1 ? !dotAt(i + 2 + 2 * k) : dotAt(i + 2 + 2 * k))
+  ))));
 }
 
-const TERM_AFTER = new Set(['=', ':=', '==', '!=', '<', '>', '<=', '>=', '+', '-', '*', '/', '%', '.', '[', '(']);
+// The operators that continue a term after its closing bracket: every infix operator, `=`/`:=`, the comma of
+// `k, v in xs`, and an adjacent suffix (`.a`, `[0]`, a call). `with`, `and` and `or` are not among them:
+// those belong to the body/group literal itself.
+const TERM_AFTER = new Set(['=', ':=', '==', '!=', '<', '>', '<=', '>=', '+', '-', '*', '/', '%', '&', '|', ',', 'in']);
+const SUFFIX_AFTER = new Set(['.', '[', '(']);
+const OPENERS = new Set(['(', '[', '{']);
+const CLOSERS = new Set([')', ']', '}']);
 
-// Whether the `{`/`(` at the parser stands for a term rather than a body/group: an empty pair, a top-level
-// `,`/`:`/`|` inside braces (a set, object or comprehension), or an operator or suffix after the closing
-// bracket (`not (1) == 1`, `not {1, 2} == {1, 2}`) makes it one. A body holds literals separated by
-// newlines or `;`, never a top-level comma.
-function termForm(p) {
-  const pairs = { '(': ')', '[': ']', '{': '}' };
-  const open = p.peek();
-  const stack = [pairs[open.value]];
-  for (let i = p.pos + 1; i < p.tokens.length; i++) {
+// The index of the bracket closing the one at `open`, or -1. Only punctuation tokens move the depth, so a
+// string holding a bracket never does.
+function closeIndex(p, open) {
+  let depth = 0;
+  for (let i = open; i < p.tokens.length; i++) {
     const tok = p.tokens[i];
-    if (pairs[tok.value] !== undefined) stack.push(pairs[tok.value]);
-    else if (tok.value === stack[stack.length - 1]) {
-      stack.pop();
-      if (stack.length === 0) {
-        if (i === p.pos + 1) return true;
-        const after = p.tokens[i + 1];
-        return after !== undefined && TERM_AFTER.has(after.value);
-      }
-    } else if (stack.length === 1 && open.value === '{'
-      && (tok.value === ',' || tok.value === ':' || tok.value === '|')) return true;
+    if (tok.type !== 'punct') continue;
+    if (OPENERS.has(tok.value)) depth += 1;
+    else if (CLOSERS.has(tok.value) && --depth === 0) return i;
   }
-  return true;
+  return -1;
+}
+
+// Whether the `{`/`(` at the parser is a term an operator continues, rather than a body/group: its closing
+// bracket is followed on the same line by a term operator or an adjacent suffix. An operator on the next
+// line starts no term: the body/group literal has ended there.
+function termContinued(p) {
+  const close = closeIndex(p, p.pos);
+  if (close === -1) return true;
+  const after = p.tokens[close + 1];
+  if (after === undefined || after.nl) return false;
+  if (TERM_AFTER.has(after.value)) return true;
+  return SUFFIX_AFTER.has(after.value) && after.start === p.tokens[close].end;
+}
+
+// Whether a top-level `in` follows the comma at `comma` inside the braces closing at `close`, before any
+// `;`: the comma of `k, v in xs`, a body literal, rather than a set or object separator.
+function commaIn(p, comma, close) {
+  let depth = 1;
+  for (let i = comma + 1; i < close; i++) {
+    const tok = p.tokens[i];
+    if (tok.type === 'punct' && OPENERS.has(tok.value)) depth += 1;
+    else if (tok.type === 'punct' && CLOSERS.has(tok.value)) depth -= 1;
+    else if (depth === 1 && tok.type === 'punct' && tok.value === ';') return false;
+    else if (depth === 1 && tok.type === 'keyword' && tok.value === 'in') return true;
+  }
+  return false;
+}
+
+// Whether the braces at `open` write a term rather than an explicit body, from the first top-level
+// punctuation inside them: a `:` (object), a `|` (comprehension) or a comma that is not `k, v in xs` makes
+// a term, because the body grammar would read the comprehension's `|` as set union and refuse or misread
+// the rest. A `;`, an `=`/`:=` or a `some`/`every`/`not` first makes a body: no term writes those at its
+// top level. A string holding one of these characters never decides it.
+function braceTerm(p, open) {
+  const close = closeIndex(p, open);
+  if (close === -1) return true;
+  let depth = 1;
+  for (let i = open + 1; i < close; i++) {
+    const tok = p.tokens[i];
+    if (tok.type === 'punct' && OPENERS.has(tok.value)) { depth += 1; continue; }
+    if (tok.type === 'punct' && CLOSERS.has(tok.value)) { depth -= 1; continue; }
+    if (depth !== 1) continue;
+    if (tok.type === 'keyword' && ['some', 'every', 'not'].includes(tok.value)) return false;
+    if (tok.type !== 'punct') continue;
+    if ([';', '=', ':='].includes(tok.value)) return false;
+    if (tok.value === ':' || tok.value === '|') return true;
+    if (tok.value === ',') return !commaIn(p, i, close);
+  }
+  return false;
+}
+
+// Whether the bracketed form at the parser is a term the body grammar would misread: braces writing a term
+// (above), or a group holding exactly those braces, `not ({x | x := 1})`.
+function bracketTerm(p) {
+  if (p.at('{')) return braceTerm(p, p.pos);
+  const open = p.pos + 1;
+  if (p.tokens[open]?.value !== '{' || !braceTerm(p, open)) return false;
+  return p.tokens[closeIndex(p, open) + 1]?.value === ')';
 }
 
 // `not` is already consumed. An enabled body/group goes to the logic-ops parser (the `logic` table's
 // `not`); anything else is the plain literal that follows, marked negated. A body reading that fails to
 // parse falls back to the plain literal: the term reading is the one OPA takes then.
 function parseNot(p, start) {
-  if ((p.at('{') || p.at('(')) && bodyEnabled(p) && !termForm(p)) {
+  if ((p.at('{') || p.at('(')) && bodyEnabled(p) && !termContinued(p) && !bracketTerm(p)) {
     const logicNot = syntaxOf('logic', 'not');
     if (logicNot !== undefined) {
       const mark = p.mark();

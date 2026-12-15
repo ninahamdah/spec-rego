@@ -25,7 +25,7 @@ test('bound variables are read inside, nothing binds out of a negation', () => {
     (err) => err.message === 'cannot assign vars inside negated expression');
 });
 
-test('explicit body and double negation', () => {
+test('explicit body, negated terms, and double negation', () => {
   const mod = (body) => [`package test\nimport future.keywords.not\np if { ${body} }`];
   const p = (body, extra = {}) => holds('data.test.p = x', { modules: mod(body), ...extra });
   assert.equal(p('not { input.a; input.b }', { input: '{"a":true}' }), true);
@@ -34,10 +34,19 @@ test('explicit body and double negation', () => {
   assert.equal(p('not { x = [1, 2][_]; x == 2 }'), false);
   assert.equal(p('not { x = [1, 2][_]; x == 3 }'), true);
   assert.equal(p('not { some n in input.xs; n < 0 }', { input: '{"xs":[1,-1]}' }), false);
-  assert.equal(holds('not not true'), true);
-  assert.equal(holds('not not false'), false);
-  // Without the keyword import, `not {1, 2}` negates a set term, not a body.
+  // `not not expr` is a parse error, as in OPA.
+  assert.throws(() => rego({ modules: [], query: 'not not true' }),
+    (err) => err.code === 'rego_parse_error');
+  // A negated set, object, comprehension or parenthesised term is not a body,
+  // with or without the keyword import: each term is defined and truthy.
   assert.equal(holds('not {1, 2}'), false);
+  assert.equal(p('not {1, 2}'), false);
+  assert.equal(p('not {}'), false);
+  assert.equal(p('not {"a": 1}'), false);
+  assert.equal(p('not {x | x := 1}'), false);
+  assert.equal(p('not {1, 2} == {1, 2}'), false);
+  assert.equal(p('not (1) == 1'), false);
+  assert.equal(p('not { false }'), true);
 });
 
 test('a strict builtin error inside a negation propagates', () => {

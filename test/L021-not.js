@@ -53,3 +53,25 @@ test('a strict builtin error inside a negation propagates', () => {
   assert.throws(() => rego({ modules: [], query: 'not 1 / 0 = 2', strict: true }),
     (err) => err.message === 'div: divide by zero');
 });
+
+test('a term operator after the bracket keeps the term reading', () => {
+  const mod = (body) => [`package test\nimport future.keywords.not\np if { ${body} }`];
+  const p = (body, extra = {}) => holds('data.test.p = x', { modules: mod(body), ...extra });
+  // Every infix operator, the comma of `k, v in xs`, and an adjacent suffix continue the term.
+  assert.equal(p('not {1} in [{1}]'), false);
+  assert.equal(p('not (1) in [1]'), false);
+  assert.equal(p('not {1} == {1}'), false);
+  assert.equal(p('not {"a": 1}.a == 1'), false);
+  assert.equal(p('not ({x | x := 1})'), false);
+  // A string holding a bracket or an operator inside a body is a string, not syntax.
+  assert.equal(p('not { x := ","; x == "," }'), false);
+  assert.equal(p('not { x := "}"; x != "" }'), false);
+  assert.equal(p('not { x := "("; x == ";" }'), true);
+  // A `some` declaration inside the braces is a body literal, not a set element.
+  assert.equal(p('not { some k, v in {"a": 1}; v == 1 }'), false);
+  assert.equal(p('not { some k, v in {"a": 1}; v == 2 }'), true);
+  // A partial keyword import enables no body form.
+  const partial = (body) => [`package test\nimport future.keywords.in\np if { ${body} }`];
+  assert.equal(holds('data.test.p = x', { modules: partial('not { false }') }), false);
+  assert.equal(holds('data.test.p = x', { modules: partial('not {1} in [{1}]') }), false);
+});
